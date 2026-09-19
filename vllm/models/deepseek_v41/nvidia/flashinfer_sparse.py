@@ -25,7 +25,9 @@ from vllm.models.deepseek_v41.sparse_mla import (
     DeepseekV4SparseMLAMetadataBuilder,
     DeepseekV41SparseSWAMetadataBuilder,
 )
+from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
+from vllm.utils.deep_gemm import get_paged_mqa_page_sizes
 from vllm.utils.flashinfer import flashinfer_trtllm_batch_decode_sparse_mla_dsv4
 from vllm.v1.attention.backend import (
     AttentionCGSupport,
@@ -114,7 +116,16 @@ class DeepseekV4FlashInferMLASparseBackend(DeepseekV4SparseMLABackend):
     ]
 
     @staticmethod
-    def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int | MultipleOf]:
+    def get_supported_kernel_block_sizes(
+        kv_cache_spec=None,
+    ) -> list[int | MultipleOf]:
+        if current_platform.is_device_capability_family(120):
+            # V4.1 sizes each compressed cache block to
+            # `max(page) * compress_ratio` on this family, so the kernel always
+            # sees a 64-state page; accept every such size so no manager block
+            # has to be split.
+            return [max(get_paged_mqa_page_sizes()) * ratio for ratio in (1, 2)]
+        return [128]
         return [128]
 
     @staticmethod
