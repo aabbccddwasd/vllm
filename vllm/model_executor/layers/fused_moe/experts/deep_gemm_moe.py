@@ -37,6 +37,8 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kMxfp8Static,
 )
 from vllm.platforms import current_platform
+from vllm.profiler.gemm_shapes import note_gemm
+from vllm.profiler.graph_annotations import graph_kernel_scope
 from vllm.utils.deep_gemm import (
     DeepGemmQuantScaleFMT,
     get_mk_alignment_for_contiguous_layout,
@@ -466,6 +468,18 @@ class DeepGemmFP4Experts(mk.FusedMoEExpertsModular):
 
         self.gemm1_clamp_limit = quant_config.gemm1_clamp_limit
 
+    def _activation_out_dim(self, N: int, activation: MoEActivation) -> int:
+        """Width of the FP8 activation that FC2 reduces over.
+
+        w13's N may be stored compact (the exact per-rank gate/up size) while
+        FC2's reduction dim has to keep the 128-rounded intermediate size that
+        the mixed FP8xFP4 GEMM requires, hence the maximum of the two.
+        """
+        return max(
+            self.adjust_N_for_activation(N, activation),
+            self.moe_config.intermediate_size_per_partition,
+        )
+
     @staticmethod
     def activation_format() -> mk.FusedMoEActivationFormat:
         return mk.FusedMoEActivationFormat.Standard
@@ -531,7 +545,7 @@ class DeepGemmFP4Experts(mk.FusedMoEExpertsModular):
         )
         assert M_sum % align_used == 0
 
-        activation_out_dim = self.adjust_N_for_activation(N, activation)
+        activation_out_dim = self._activation_out_dim(N, activation)
         # workspace1 holds the permuted and requantized FP8 activations. The
         # workspace manager allocates it in the model activation dtype, so
         # account for the dtype sizes rather than overallocating BF16/FP16.
@@ -551,7 +565,7 @@ class DeepGemmFP4Experts(mk.FusedMoEExpertsModular):
         scale_fmt = DeepGemmQuantScaleFMT.from_oracle()
 
         M_sum, N = input.size()
-        activation_out_dim = self.adjust_N_for_activation(N, activation)
+        activation_out_dim = self._activation_out_dim(N, activation)
 
         if activation == MoEActivation.SILU:
             # Fused gate+mul+quant kernels for the common SILU case.
@@ -661,7 +675,7 @@ class DeepGemmFP4Experts(mk.FusedMoEExpertsModular):
             )
 
             # SwiGLU activation + FP8 requant
-            activation_out_dim = self.adjust_N_for_activation(N, activation)
+            activation_out_dim = self._activation_out_dim(N, activation)
             quant_out = _resize_cache(
                 workspace13.view(dtype=torch.float8_e4m3fn), (M_sum, activation_out_dim)
             )
@@ -671,14 +685,22 @@ class DeepGemmFP4Experts(mk.FusedMoEExpertsModular):
 
             # FC2: FP8 activations x FP4 weights
             mm2_out = _resize_cache(workspace2, (M_sum, K))
-            m_grouped_fp8_fp4_gemm_nt_contiguous(
-                (a2q, a2q_scale),
-                (w2.view(torch.int8), self.w2_scale),
-                mm2_out,
-                expert_ids,
-                recipe_a=(1, self._ACT_BLOCK_K),
-                recipe_b=(1, self._WEIGHT_BLOCK_K),
-            )
+            with graph_kernel_scope({"component": "moe.gemm2"}):
+                note_gemm(
+                    "deepgemm.fp8_fp4_moe_gemm2",
+                    M=M_sum,
+                    N=K,
+                    K=a2q.size(1),
+                    local_experts=local_num_experts,
+                )
+                m_grouped_fp8_fp4_gemm_nt_contiguous(
+                    (a2q, a2q_scale),
+                    (w2.view(torch.int8), self.w2_scale),
+                    mm2_out,
+                    expert_ids,
+                    recipe_a=(1, self._ACT_BLOCK_K),
+                    recipe_b=(1, self._WEIGHT_BLOCK_K),
+                )
 
         if apply_router_weight_on_input:
             topk_weights = torch.ones_like(topk_weights)
