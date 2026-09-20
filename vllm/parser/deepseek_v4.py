@@ -32,13 +32,17 @@ from vllm.parser.engine.parser_engine_config import (
     ParserState,
     Transition,
 )
-from vllm.tool_parsers.utils import find_tool_properties
+from vllm.tool_parsers.utils import find_tool_name, find_tool_properties
 
 if TYPE_CHECKING:
     from vllm.tokenizers import TokenizerLike
     from vllm.tool_parsers.abstract_tool_parser import Tool
 
 _DSML = "｜DSML｜"
+
+# Optional marker in parameter spellings: ``<parameter name="x" ...>`` and
+# ``<｜DSML｜ parameter name="x" ...>`` are both accepted.
+_DSML_MARKER = rf"(?:{re.escape(_DSML)}\s*)?"
 
 DSML_THINK_START = "<think>"
 DSML_THINK_END = "</think>"
@@ -56,16 +60,24 @@ DSML_TOOL_START_VARIANTS: tuple[str, ...] = (
     f"<{_DSML}tool>",
 )
 
+# Marker-less invoke openers. Long-context degeneration blends the
+# Anthropic-style XML tool format into a DSML block: the invoke line arrives
+# as ``<parameter name="bash">`` (or ``<invoke name="bash">``) while the
+# parameters and closers stay canonical. The block then matches no terminal and
+# the whole tool call is echoed to the client as plain text.
+DSML_INVOKE_ALT_PREFIXES: tuple[str, ...] = ('<parameter name="', '<invoke name="')
+DSML_INVOKE_ALT_END = "</invoke>"
 
-def _param_patterns(
-    param_start: str, param_close: str
-) -> tuple[re.Pattern, re.Pattern]:
-    """Complete and trailing-partial parameter regexes for one DSML dialect.
 
-    The ``string`` attribute is optional: the model sometimes omits it, and
-    dropping such a parameter hands the client a tool call with no arguments.
+def _param_patterns() -> tuple[re.Pattern, re.Pattern]:
+    """Complete and trailing-partial DSML parameter regexes.
+
+    The ``|DSML|`` marker and the ``string`` attribute are both optional: the
+    model drops either when it blends the Anthropic-style XML tool format into
+    a DSML block, and dropping such a parameter hands the client a tool call
+    with no arguments.
     """
-    start, close = re.escape(param_start), re.escape(param_close)
+    start, close = rf"<{_DSML_MARKER}parameter", rf"</{_DSML_MARKER}parameter>"
     head = rf'{start}\s+name="([^"]+)"(?:\s+string="([^"]*)")?\s*>'
     return (
         re.compile(rf"{head}(.*?)(?:{close}|(?={start}\s+name=))", re.DOTALL),
@@ -73,7 +85,7 @@ def _param_patterns(
     )
 
 
-_PARAM_RE, _PARTIAL_PARAM_RE = _param_patterns(DSML_PARAM_START, DSML_PARAM_CLOSE)
+_PARAM_RE, _PARTIAL_PARAM_RE = _param_patterns()
 
 
 def _dsml_arg_converter(
@@ -159,6 +171,8 @@ def deepseek_v4_config(thinking: bool = False) -> ParserEngineConfig:
             "INVOKE_END": DSML_INVOKE_END,
             "PARAM_START": DSML_PARAM_START,
             "PARAM_CLOSE": DSML_PARAM_CLOSE,
+            "INVOKE_ALT": DSML_INVOKE_ALT_PREFIXES,
+            "INVOKE_ALT_END": DSML_INVOKE_ALT_END,
         },
         token_id_terminals={
             "THINK_START": DSML_THINK_START,
@@ -198,9 +212,32 @@ def deepseek_v4_config(thinking: bool = False) -> ParserEngineConfig:
                 ParserState.TOOL_NAME,
                 (EventType.TOOL_CALL_START,),
             ),
+            # DeepSeek V4 can intermittently omit or corrupt the outer
+            # <｜DSML｜tool_calls> wrapper while still emitting a complete
+            # invoke. Hold this recovery path until the function name is
+            # complete and verify that the request actually declared it.
             (ParserState.CONTENT, "INVOKE_PREFIX"): Transition(
                 ParserState.TOOL_NAME,
                 (EventType.TOOL_CALL_START,),
+                provisional_tool_call=True,
+            ),
+            # A marker-less opener is a guess too: ``<parameter name="x">`` in
+            # content is either a mangled invoke or a parameter whose opening
+            # lost its DSML marker. Only a name the request declared commits.
+            (ParserState.CONTENT, "INVOKE_ALT"): Transition(
+                ParserState.TOOL_NAME,
+                (EventType.TOOL_CALL_START,),
+                provisional_tool_call=True,
+            ),
+            (ParserState.TOOL_PREAMBLE, "INVOKE_ALT"): Transition(
+                ParserState.TOOL_NAME,
+                (EventType.TOOL_CALL_START,),
+                provisional_tool_call=True,
+            ),
+            (ParserState.TOOL_BETWEEN, "INVOKE_ALT"): Transition(
+                ParserState.TOOL_NAME,
+                (EventType.TOOL_CALL_START,),
+                provisional_tool_call=True,
             ),
             (ParserState.TOOL_NAME, "INVOKE_NAME_END"): Transition(
                 ParserState.TOOL_ARGS,
@@ -209,6 +246,12 @@ def deepseek_v4_config(thinking: bool = False) -> ParserEngineConfig:
             (ParserState.TOOL_ARGS, "INVOKE_END"): Transition(
                 ParserState.TOOL_BETWEEN,
                 (EventType.TOOL_CALL_END,),
+                commit_provisional_tool_call=True,
+            ),
+            (ParserState.TOOL_ARGS, "INVOKE_ALT_END"): Transition(
+                ParserState.TOOL_BETWEEN,
+                (EventType.TOOL_CALL_END,),
+                commit_provisional_tool_call=True,
             ),
             (ParserState.TOOL_ARGS, "TOOL_END"): Transition(
                 ParserState.TOOL_BETWEEN,
@@ -238,6 +281,10 @@ def deepseek_v4_config(thinking: bool = False) -> ParserEngineConfig:
         },
         arg_converter=_dsml_arg_converter,
         arg_structural_chars=frozenset(">"),
+        # Orphan structural closers emitted by long-context degeneration are
+        # markup, never client-visible text; the engine drops them in a
+        # content state instead of echoing them (see _on_terminal).
+        absorb_terminals=frozenset({"PARAM_CLOSE", "INVOKE_END", "TOOL_END"}),
         strip_content_whitespace_with_tools=False,
         tool_args_json=False,
     )
@@ -266,6 +313,26 @@ class DeepSeekV4Parser(ParserEngine):
             **kwargs,
         )
         self._arg_converter = self._convert_args
+        self._recovery_tools: list[Tool] = list(tools or [])
+        self._engine.recovery_tool_name_validator = self._can_recover_tool_name
+
+    def _check_skip_tool_parsing(self, request) -> None:
+        super()._check_skip_tool_parsing(request)
+        tools = getattr(request, "tools", None) or []
+        self._recovery_tools = (
+            [] if getattr(request, "tool_choice", None) == "none" else list(tools)
+        )
+
+    def _can_recover_tool_name(self, name: str) -> bool:
+        """Whether *name* may open a recovered (wrapper-less) tool call.
+
+        Recovery rewrites text the client would otherwise have received into a
+        tool call, so it is limited to calls the request actually declared: an
+        undeclared name means the model is quoting DSML syntax, not invoking.
+        """
+        return bool(
+            name and self._recovery_tools and find_tool_name(self._recovery_tools, name)
+        )
 
     def _convert_args(self, raw_args: str, partial: bool) -> str:
         converter = self.parser_engine_config.arg_converter

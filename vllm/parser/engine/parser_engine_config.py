@@ -41,6 +41,13 @@ class Transition:
     events: tuple[EventType, ...] = field(default_factory=tuple)
     skip_in_token_id_mode: bool = False
 
+    # Open a tool call whose existence is not yet proven. The engine holds the
+    # events back, validates the function name, and only commits the call when
+    # a transition marked ``commit_provisional_tool_call`` fires; otherwise it
+    # rolls back and re-emits the raw text as content.
+    provisional_tool_call: bool = False
+    commit_provisional_tool_call: bool = False
+
 
 @dataclass(frozen=True)
 class ParserEngineConfig:
@@ -92,6 +99,11 @@ class ParserEngineConfig:
 
     # Special tokens exempt from auto-drop but not state-machine terminals.
     preserve_tokens: frozenset[str] = field(default_factory=frozenset)
+
+    # Structural markup terminals that carry no text of their own. A stray one
+    # that reaches a content state with no matching transition is dropped
+    # instead of echoed back to the client (see ``_on_terminal``).
+    absorb_terminals: frozenset[str] = field(default_factory=frozenset)
 
     # Special tokens delimiting conversation turns in the prompt only
     # considers reasoning markers after the last boundary token.

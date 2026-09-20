@@ -381,6 +381,11 @@ class TestMissingToolCallsWrapper:
         f"{DSML_INVOKE_END}\n"
     )
 
+    @pytest.fixture(autouse=True)
+    def declare_terminal(self, mock_request):
+        # Recovery only promotes calls whose name the request declared.
+        mock_request.tools = [_make_tool("terminal", {"command": {"type": "string"}})]
+
     @pytest.mark.parametrize("trailing_end", [True, False])
     def test_non_streaming(self, mock_tokenizer, mock_request, trailing_end):
         text = "Let me run it.\n" + self._ORPHAN

@@ -146,3 +146,158 @@ def test_python_argument_conversion_and_partial_values():
         "bare": 7,
         "text": "  a<b",
     }
+
+
+# ── Marker-less invoke opener (production leak) ───────────────────────
+#
+# Raw model text captured from a DeepSeek-V4.1-Flash agent session
+# (2026-09-20, 275k-token context, 43 affected turns). Long-context
+# degeneration replaced the ``<｜DSML｜ invoke name="…">`` opener with an
+# Anthropic-style ``<parameter name="…">`` line while leaving the parameters
+# and closers canonical. No terminal matched, so the whole call was echoed to
+# the client as content and the agent stalled with no tool call.
+
+LEAK_TOOLS = [
+    {"type": "function", "function": {"name": name, "parameters": {}}}
+    for name in ("bash", "read_image")
+]
+
+LEAK_DEGRADED_PARAMS = (
+    "第 13 轮。先确认渲染恢复，再启用掩码路径：\n\n"
+    '<parameter name="bash">\n'
+    '<｜DSML｜ parameter name="command" string="true">ls -la</｜DSML｜ parameter>\n'
+    '<｜DSML｜ parameter name="description" string="true">Verify</｜DSML｜ parameter>\n'
+    '<｜DSML｜ parameter name="timeoutMs" string="false">320000</｜DSML｜ parameter>\n'
+    "</｜DSML｜ invoke>\n"
+    "</｜DSML｜ calls>"
+)
+
+LEAK_BARE_XML = (
+    "**抓到了** ✓（13.4% 有内容）。看画面：\n\n"
+    '<parameter name="read_image">\n'
+    '<parameter name="file_path">/shots/game_screen.png</parameter>\n'
+    "</invoke>"
+)
+
+LEAK_CASES = [
+    (
+        LEAK_DEGRADED_PARAMS,
+        "bash",
+        {"command": "ls -la", "description": "Verify", "timeoutMs": 320000},
+        "第 13 轮。先确认渲染恢复，再启用掩码路径：\n\n",
+    ),
+    (
+        LEAK_BARE_XML,
+        "read_image",
+        {"file_path": "/shots/game_screen.png"},
+        "**抓到了** ✓（13.4% 有内容）。看画面：\n\n",
+    ),
+]
+
+
+@pytest.mark.parametrize(("text", "name", "arguments", "content"), LEAK_CASES)
+@pytest.mark.parametrize("chunk_size", [1, 7, 10000])
+def test_marker_less_invoke_opener_is_recovered(
+    text,
+    name,
+    arguments,
+    content,
+    chunk_size,
+):
+    tokenizer, tokens = tokenizer_for(text, False)
+    parser = parser_for(tokenizer, {"thinking": False})
+    output = collect_output(
+        replay_streaming(
+            parser,
+            tokens,
+            chunk_size=chunk_size,
+            finished_on_last=True,
+            tools=LEAK_TOOLS,
+        )
+    )
+    assert [call["name"] for call in output.tool_calls] == [name]
+    assert json.loads(output.tool_calls[0]["arguments"]) == arguments
+    assert output.content == content
+    assert "DSML" not in output.content
+    assert "<parameter" not in output.content
+
+
+@pytest.mark.parametrize(("text", "name", "arguments", "content"), LEAK_CASES)
+def test_marker_less_invoke_opener_is_recovered_non_streaming(
+    text,
+    name,
+    arguments,
+    content,
+):
+    tokenizer, tokens = tokenizer_for(text, False)
+    parser = parser_for(tokenizer, {"thinking": False})
+    reasoning, parsed_content, calls = parser.parse(
+        text,
+        _test_request(tools=LEAK_TOOLS),
+        enable_auto_tools=True,
+        model_output_token_ids=[tid for tid, _ in tokens],
+    )
+    assert not (reasoning or "")
+    assert [call.name for call in calls] == [name]
+    assert json.loads(calls[0].arguments) == arguments
+    assert (parsed_content or "") == content
+
+
+def test_undeclared_marker_less_opener_is_not_promoted_to_a_tool_call():
+    """Recovery rewrites client-visible text, so only declared names commit."""
+    text = '见下：\n\n<parameter name="not_a_tool">\n<parameter name="x">1</parameter>'
+    tokenizer, tokens = tokenizer_for(text, False)
+    parser = parser_for(tokenizer, {"thinking": False})
+    output = collect_output(
+        replay_streaming(
+            parser,
+            tokens,
+            chunk_size=1,
+            finished_on_last=True,
+            tools=LEAK_TOOLS,
+        )
+    )
+    assert output.tool_calls == []
+    assert "见下：" in output.content
+
+
+def test_marker_less_opener_is_not_recovered_without_requested_tools():
+    """``tool_choice="none"`` must not turn echoed text into a call."""
+    tokenizer, tokens = tokenizer_for(LEAK_DEGRADED_PARAMS, False)
+    parser = parser_for(tokenizer, {"thinking": False})
+    request = _test_request(tools=LEAK_TOOLS)
+    request.tool_choice = "none"
+    _, content, calls = parser.parse(
+        LEAK_DEGRADED_PARAMS,
+        request,
+        enable_auto_tools=True,
+        model_output_token_ids=[tid for tid, _ in tokens],
+    )
+    assert not calls
+    assert "第 13 轮" in (content or "")
+
+
+@pytest.mark.parametrize("chunk_size", [1, 5, 10000])
+def test_v4_unspaced_spelling_is_accepted_by_v41(chunk_size):
+    """The model intermittently falls back to the V4 (unspaced) tag names."""
+    text = (
+        "\n\n<｜DSML｜tool_calls>\n"
+        '<｜DSML｜invoke name="bash">\n'
+        '<｜DSML｜parameter name="command" string="true">ls -la</｜DSML｜parameter>\n'
+        "</｜DSML｜invoke>\n"
+        "</｜DSML｜tool_calls>"
+    )
+    tokenizer, tokens = tokenizer_for(text, True)
+    parser = parser_for(tokenizer, {"thinking": False})
+    output = collect_output(
+        replay_streaming(
+            parser,
+            tokens,
+            chunk_size=chunk_size,
+            finished_on_last=True,
+            tools=LEAK_TOOLS,
+        )
+    )
+    assert [call["name"] for call in output.tool_calls] == ["bash"]
+    assert json.loads(output.tool_calls[0]["arguments"]) == {"command": "ls -la"}
+    assert "DSML" not in output.content
