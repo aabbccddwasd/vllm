@@ -5,6 +5,7 @@ from torch.nn.parameter import Parameter
 
 import vllm._custom_ops as ops
 from vllm.logger import init_logger
+from vllm.triton_utils import tl, triton
 from vllm.model_executor.custom_op import PluggableLayer
 from vllm.model_executor.layers.linear import (
     ReplicatedLinear,
@@ -15,6 +16,133 @@ from vllm.platforms import current_platform
 from vllm.utils.torch_utils import direct_register_custom_op
 
 logger = init_logger(__name__)
+
+# The DSV4.1 router gate is a thin bf16 GEMM, (M, 5120) @ (5120, 384).
+# cuBLASLt answers it with a 40-way split-K kernel plus a second reduction
+# kernel; both are latency-bound at decode batch sizes.  One Triton split-K
+# GEMM with a compact reduction is measurably cheaper for these small batches
+# (it only claims this exact shape, so other routers keep the cuBLAS path).
+_ROUTER_GATE_N = 384
+_ROUTER_GATE_K = 5120
+_ROUTER_GATE_MAX_M = 32
+_ROUTER_GATE_BN = 16
+_ROUTER_GATE_BK = 128
+_ROUTER_GATE_SPLIT_K = 20
+
+
+@triton.jit
+def _router_gate_gemm_kernel(
+    x_ptr,
+    w_ptr,
+    part_ptr,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+):
+    pid_n = tl.program_id(0)
+    pid_k = tl.program_id(1)
+    pid_m = tl.program_id(2)
+    tiles_per_split = (K // BK) // SPLIT_K
+    k_start = pid_k * tiles_per_split * BK
+    k_end = k_start + tiles_per_split * BK
+
+    offs_m = pid_m * BM + tl.arange(0, BM)
+    offs_n = pid_n * BN + tl.arange(0, BN)
+    mask_m = offs_m < M
+    mask_n = offs_n < N
+    acc = tl.zeros((BM, BN), dtype=tl.float32)
+    for k0 in range(k_start, k_end, BK):
+        offs_k = k0 + tl.arange(0, BK)
+        x = tl.load(
+            x_ptr + offs_m[:, None] * K + offs_k[None, :],
+            mask=mask_m[:, None],
+            other=0.0,
+        )
+        w = tl.load(
+            w_ptr + offs_n[:, None] * K + offs_k[None, :],
+            mask=mask_n[:, None],
+            other=0.0,
+        )
+        acc += tl.dot(x, tl.trans(w))
+
+    out_ptrs = part_ptr + pid_k * M * N + offs_m[:, None] * N + offs_n[None, :]
+    tl.store(out_ptrs, acc, mask=mask_m[:, None] & mask_n[None, :])
+
+
+@triton.jit
+def _router_gate_reduce_kernel(
+    part_ptr,
+    out_ptr,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+    BN: tl.constexpr,
+):
+    pid_n = tl.program_id(0)
+    pid_m = tl.program_id(1)
+    offs = pid_n * BN + tl.arange(0, BN)
+    live = offs < N
+    acc = tl.zeros((BN,), dtype=tl.float32)
+    for s in tl.static_range(SPLIT_K):
+        acc += tl.load(part_ptr + s * M * N + pid_m * N + offs, mask=live, other=0.0)
+    tl.store(out_ptr + pid_m * N + offs, acc, mask=live)
+
+
+def _triton_router_gate(
+    x: torch.Tensor, weight: torch.Tensor
+) -> torch.Tensor | None:
+    if (
+        x.dtype is not torch.bfloat16
+        or weight.dtype is not torch.bfloat16
+        or x.ndim != 2
+        or weight.ndim != 2
+        or x.shape[1] != _ROUTER_GATE_K
+        or weight.shape != (_ROUTER_GATE_N, _ROUTER_GATE_K)
+        or not 0 < x.shape[0] <= _ROUTER_GATE_MAX_M
+        or not x.is_contiguous()
+        or not weight.is_contiguous()
+    ):
+        return None
+    m = x.shape[0]
+    partial = torch.empty(
+        (_ROUTER_GATE_SPLIT_K, m, _ROUTER_GATE_N),
+        dtype=torch.float32,
+        device=x.device,
+    )
+    out = torch.empty((m, _ROUTER_GATE_N), dtype=torch.float32, device=x.device)
+    _router_gate_gemm_kernel[
+        (
+            _ROUTER_GATE_N // _ROUTER_GATE_BN,
+            _ROUTER_GATE_SPLIT_K,
+            triton.cdiv(m, 16),
+        )
+    ](
+        x,
+        weight,
+        partial,
+        M=m,
+        N=_ROUTER_GATE_N,
+        K=_ROUTER_GATE_K,
+        BM=16,
+        BN=_ROUTER_GATE_BN,
+        BK=_ROUTER_GATE_BK,
+        SPLIT_K=_ROUTER_GATE_SPLIT_K,
+        num_warps=4,
+    )
+    _router_gate_reduce_kernel[(_ROUTER_GATE_N // _ROUTER_GATE_BN, m)](
+        partial,
+        out,
+        M=m,
+        N=_ROUTER_GATE_N,
+        SPLIT_K=_ROUTER_GATE_SPLIT_K,
+        BN=_ROUTER_GATE_BN,
+        num_warps=2,
+    )
+    return out
 
 
 @PluggableLayer.register("gate_linear")
@@ -281,7 +409,9 @@ class GateLinear(ReplicatedLinear):
 
         # Tier 5: cuBLAS bf16→fp32
         if self.allow_cublas_router_gemm and x.dtype == torch.bfloat16:
-            output = torch.mm(x, self.weight.T, out_dtype=torch.float32)
+            output = _triton_router_gate(x, self.weight)
+            if output is None:
+                output = torch.mm(x, self.weight.T, out_dtype=torch.float32)
             return self._return(output)
 
         # Tier 6: F.linear (ReplicatedLinear)
