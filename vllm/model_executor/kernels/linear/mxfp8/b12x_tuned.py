@@ -47,13 +47,17 @@ Opt in with ``VLLM_MXFP8_BACKEND_POLICY=b12x_tuned``.
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import torch
 import triton
 import triton.language as tl
+from torch.nn.parameter import Parameter
 
 import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fusion.quant_activation import (
+    QuantizedActivation,
     as_quantized_activation,
 )
 from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
@@ -171,6 +175,29 @@ class B12xTunedMxfp8LinearKernel(FlashInferCutlassMxfp8LinearKernel):
             return False, "set VLLM_MXFP8_BACKEND_POLICY=b12x_tuned"
         return super().is_supported(compute_capability)
 
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        super().process_weights_after_loading(layer)
+        weight = layer.weight.data
+        if weight.ndim != 2 or weight.dtype != torch.float8_e4m3fn:
+            return
+        _, k = weight.shape
+        pad = (-k) % 128
+        # The shared expert's down projection lands at K=576 after TP4, which
+        # b12x rejects (tile_k=128).  Zero-padding K to 640 keeps the F8_128x4
+        # scale layout unchanged (ceil(576/128) == 640/128 k-tiles) and lets
+        # b12x split-K replace the narrow-grid CUTLASS fallback (measured
+        # 6.1 vs 11.8 us at M=1, 8.5 vs 11.4 us at M=4 on this box).  Only pad
+        # when the tail is small; a nearly empty extra tile would only cost
+        # bandwidth.
+        if pad == 0 or pad * 4 > k or weight.shape[0] % 128:
+            return
+        padded = torch.zeros(
+            (weight.shape[0], k + pad), dtype=weight.dtype, device=weight.device
+        )
+        padded[:, :k].copy_(weight)
+        layer.weight = Parameter(padded, requires_grad=False)
+        layer._b12x_k_pad = pad
+
     def apply_weights(
         self,
         layer: torch.nn.Module,
@@ -180,6 +207,13 @@ class B12xTunedMxfp8LinearKernel(FlashInferCutlassMxfp8LinearKernel):
         weight = layer.weight
         weight_scale = layer.weight_scale
         N, K = weight.shape
+        pad = getattr(layer, "_b12x_k_pad", 0)
+        if pad:
+            if isinstance(x, QuantizedActivation):
+                if x.data.shape[-1] == K - pad:
+                    x = replace(x, data=torch.nn.functional.pad(x.data, (0, pad)))
+            elif isinstance(x, torch.Tensor) and x.shape[-1] == K - pad:
+                x = torch.nn.functional.pad(x, (0, pad))
         M = x.shape[0] if hasattr(x, "shape") else -1
         tile_m, split_k = _plan(N, K, M)
         note_gemm(
