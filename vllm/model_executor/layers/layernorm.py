@@ -80,6 +80,22 @@ class RMSNorm(CustomOp):
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """PyTorch-native implementation equivalent to forward()."""
         if residual is None:
+            if (
+                self.variance_size_override is None
+                and x.is_cuda
+                and x.dtype in (torch.float16, torch.bfloat16, torch.float32)
+                and not torch.compiler.is_compiling()
+            ):
+                # Outside a compiled region the IR op uses the native torch
+                # reference (many kernels); the CUDA op is one kernel.
+                out = torch.empty_like(x)
+                torch.ops._C.rms_norm(
+                    out,
+                    x,
+                    self.weight.data if self.pass_weight else None,
+                    self.variance_epsilon,
+                )
+                return out
             return ir.ops.rms_norm(
                 x,
                 self.weight.data if self.pass_weight else None,
