@@ -82,16 +82,25 @@ def mhc_fused_post_pre_split_config(
     # The projection tiles supply the parallelism a small token count cannot,
     # so the tile grows with the batch: 1.3x at one token and 1.03x at 32
     # against a split-k GEMM given the split its own estimator computes.
-    if num_tokens < 16:
-        tile_n, n_splits = 2, 8
+    # At one or two tokens the projection is latency-bound and a larger split
+    # gives more CTAs to the 24 x 20480 GEMM: on SM120, 20 splits measured
+    # 5.49 us at one token against 6.25 us for 8. Four tokens already keep the
+    # SMs busy enough that the extra split loses in the served graph, so only
+    # the smallest batches take it.
+    if num_tokens <= 2:
+        tile_n, target_splits = 2, 20
+    elif num_tokens < 16:
+        tile_n, target_splits = 2, 8
     else:
-        tile_n, n_splits = 6, 8
-    # The kernel drops projection tiles and k-slices it cannot fill evenly.
+        tile_n, target_splits = 6, 8
     mix_size = hc_mult * (hc_mult + 2)
+    # The kernel drops projection tiles and k-slices it cannot fill evenly.
     while tile_n > 1 and mix_size % tile_n:
         tile_n -= 1
-    while n_splits > 1 and hidden_size % (n_splits * n_thr):
-        n_splits //= 2
+    max_splits = hidden_size // n_thr
+    n_splits = min(target_splits, max_splits)
+    while n_splits > 1 and max_splits % n_splits:
+        n_splits -= 1
     return tile_n, n_splits, n_thr
 
 
